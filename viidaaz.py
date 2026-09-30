@@ -57,7 +57,7 @@ STRATEGY_CLIENTS = {
     "TV": ["tv"],
 }
 
-APP_VERSION = "v2.6"
+APP_VERSION = "v2.7"
 
 # Auto-update source: latest GitHub release + Setup asset below.
 GITHUB_OWNER = "JonamMadeda"
@@ -178,6 +178,30 @@ def _ffmpeg_exe() -> str | None:
     if os.path.isfile(bundled):
         return bundled
     return shutil.which("ffmpeg")
+
+
+def _js_runtime() -> tuple:
+    """First usable JS runtime for yt-dlp (name, path), else (None, None).
+
+    yt-dlp uses it to solve YouTube's player challenge (signature / `n`
+    parameter). Deno/Node/Bundle all satisfy it; the default Deno user
+    install dir is checked too, in case it isn't on PATH yet.
+    """
+    for name in ("deno", "node", "bun"):
+        found = shutil.which(name)
+        if found:
+            return name, found
+    try:
+        if sys.platform.startswith("win"):
+            cand = os.path.join(os.environ.get("USERPROFILE") or "", ".deno",
+                                "bin", "deno.exe")
+        else:
+            cand = os.path.join(str(Path.home()), ".deno", "bin", "deno")
+        if os.path.isfile(cand):
+            return "deno", cand
+    except Exception:
+        pass
+    return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +347,7 @@ class ViidaazApp(ctk.CTk):
         self._build_footer()
         self._init_config_and_theme()
         self._refresh_ffmpeg_badge()
+        self._refresh_js_badge()
         self._startup_checks()
         self._launch_fullscreen()
         self.bind("<Configure>", self._on_root_resize)
@@ -610,15 +635,10 @@ class ViidaazApp(ctk.CTk):
             pass
 
     def _content_need(self) -> tuple:
-        """Minimum window (w, h) showing everything unclipped, measured live."""
-        try:
-            deck = self.command_card.winfo_reqheight()
-            rail = self.controls_col.winfo_reqheight()
-            prog = self.progress_card.winfo_reqheight()
-        except Exception:
-            return 980, 700
-        zone2 = max(rail, prog + 140)  # 140px keeps the activity log useful
-        return 980, 66 + 2 + deck + 10 + zone2 + 24 + 32
+        """Baseline window size. Zone 2 overflow is handled by its own
+        scrollbar, so content height must never drive window growth (that
+        is what resized the window when a left card was expanded)."""
+        return 980, 660
 
     def _guard_now(self):
         if self._guard_busy:
@@ -631,7 +651,7 @@ class ViidaazApp(ctk.CTk):
             except Exception:
                 zoomed = False
             w, h, x, y = (self.winfo_width(), self.winfo_height(),
-                          self.winfo_x(), self.winfo_y())
+                           self.winfo_x(), self.winfo_y())
             # Maximized windows legitimately bleed a few px past the work
             # area (invisible borders/shadows). Never "fix" those — touching
             # a healthy maximize is what yanks it back down.
@@ -639,22 +659,16 @@ class ViidaazApp(ctk.CTk):
             if zoomed and w <= sw + TOL and h <= sh + TOL and x >= ox - TOL \
                     and y >= oy - TOL:
                 return
-            need_w, need_h = self._content_need()
-            want_w = min(max(need_w, 980), sw)
-            want_h = min(max(need_h, 660), sh)
+            # Overflow-only guardian: shrink/reposition a window that spills
+            # off-screen. Never enlarges the window to fit content — Zone 2
+            # scrolls internally instead.
             new_w, new_x = w, x
-            if w < want_w and want_w <= sw and not zoomed:
-                new_w = want_w
-            elif w > sw + TOL:
+            if w > sw + TOL:
                 new_w, new_x = sw, ox
             elif x < ox - 32 or x > ox + sw - 120:
                 new_x = ox
             new_h, new_y = h, y
-            if h < want_h and want_h <= sh and not zoomed:
-                new_h = want_h
-                if y < oy or y > oy + sh - want_h:
-                    new_y = oy
-            elif h > sh + TOL:
+            if h > sh + TOL:
                 new_h, new_y = sh, oy
             elif y < oy - 32 or y > oy + sh - 120:
                 new_y = oy
@@ -725,11 +739,24 @@ class ViidaazApp(ctk.CTk):
             corner_radius=8, width=110, height=30,
         )
         self.ffmpeg_badge.grid(row=0, column=1, padx=(0, 10))
+        self.js_badge = ctk.CTkLabel(
+            right, text="● JS", font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=MUTED_TEXT, fg_color="#1A1A1A",
+            corner_radius=8, width=96, height=30,
+        )
+        self.js_badge.grid(row=0, column=2, padx=(0, 10))
+        # Click for JS-runtime status / one-click Deno install.
+        try:
+            self.js_badge.configure(cursor="hand2")
+            self.js_badge.bind(
+                "<Button-1>", lambda _e: self._js_runtime_dialog())
+        except Exception:
+            pass
         self.version_label = ctk.CTkLabel(
             right, text=APP_VERSION, font=ctk.CTkFont(size=12),
             text_color=MUTED_TEXT,
         )
-        self.version_label.grid(row=0, column=2)
+        self.version_label.grid(row=0, column=3)
         # Click the version to check for updates (auto-checked at startup).
         try:
             self.version_label.configure(cursor="hand2")
@@ -752,31 +779,136 @@ class ViidaazApp(ctk.CTk):
         self._build_command_card()
 
         # ---- Zone 2: settings rail + monitor ----
+        # Independent panes with HARD widths: each rail lives in a
+        # fixed-width scroll container whose canvas forces the inner width,
+        # so no child (unwrapped label, wide option menu) can ever stretch
+        # the column and shove the other pane. A rail scrollbar only ever
+        # appears if that rail itself overflows vertically.
         self.split = ctk.CTkFrame(self.content, fg_color="transparent")
         self.split.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        self.split.grid_columnconfigure(0, weight=0, minsize=372)
         self.split.grid_columnconfigure(1, weight=1)
         self.split.grid_rowconfigure(0, weight=1)
 
-        # Settings rail — plain frame, no scrollbar: every card fits by
-        # design (compact rhythm), nothing may hide behind a scroll.
-        self.controls_col = ctk.CTkFrame(self.split, fg_color="transparent")
-        self.controls_col.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        # Settings rail — width is capped by the container, never by content.
+        self.rail_scroll = ctk.CTkScrollableFrame(
+            self.split, fg_color="transparent", corner_radius=0,
+            border_width=0, width=372,
+            scrollbar_button_color="#3A3A3A",
+            scrollbar_button_hover_color=ACCENT)
+        self.rail_scroll.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        self.controls_col = ctk.CTkFrame(self.rail_scroll,
+                                         fg_color="transparent")
+        self.controls_col.pack(fill="both", expand=True)
         self.controls_col.grid_columnconfigure(0, weight=1)
 
         self._build_output_card()
         self._build_destination_card()
         self._build_cookies_card()
 
-        self.monitor_col = ctk.CTkFrame(self.split, fg_color="transparent")
-        self.monitor_col.grid(row=0, column=1, sticky="nsew")
+        # Right monitor — the ONLY Zone 2 scrollbar lives here, so Status /
+        # Queue / Activity scroll as one pane without moving the left rail.
+        self.monitor_scroll = ctk.CTkScrollableFrame(
+            self.split, fg_color="transparent", corner_radius=0,
+            border_width=0, scrollbar_button_color="#3A3A3A",
+            scrollbar_button_hover_color=ACCENT)
+        self.monitor_scroll.grid(row=0, column=1, sticky="nsew")
+        self.monitor_col = ctk.CTkFrame(self.monitor_scroll,
+                                        fg_color="transparent")
+        self.monitor_col.pack(fill="both", expand=True)
         self.monitor_col.grid_columnconfigure(0, weight=1)
-        self.monitor_col.grid_rowconfigure(2, weight=1)
+        # minsize keeps Activity reserving space even when the video-meta
+        # row and queue card pop in mid-download; extra overflow scrolls.
+        self.monitor_col.grid_rowconfigure(2, weight=1, minsize=300)
 
         self._build_progress_card()
         self._build_queue_card()
         self._build_log_card()
 
+        # Scrollbars stay hidden until their pane actually overflows.
+        # (The Activity textbox already does this natively.)
+        for _pane in (self.rail_scroll, self.monitor_scroll,
+                      self.queue_list):
+            self._autohide_scrollbar(_pane)
+
         self._title_lookup_after_id = None
+
+    def _autohide_scrollbar(self, frame):
+        """Show a CTkScrollableFrame's scrollbar only on overflow.
+
+        Compares canvas content height vs viewport height on every layout
+        pass (coalesced via after_idle). Only acts on state changes, so no
+        show/hide oscillation is possible.
+        """
+        try:
+            bar = frame._scrollbar
+            canvas = frame._parent_canvas
+        except AttributeError:
+            return
+        try:
+            grid_info = {k: v for k, v in dict(bar.grid_info()).items()
+                         if k != "in"}
+        except Exception:
+            grid_info = {}
+        state = {"pending": False, "shown": True}
+
+        def _apply(show: bool):
+            try:
+                if show and not state["shown"]:
+                    state["shown"] = True
+                    if grid_info:
+                        bar.grid(**grid_info)
+                    else:
+                        bar.grid(row=1, column=1, sticky="nsew")
+                elif not show and state["shown"]:
+                    state["shown"] = False
+                    bar.grid_remove()
+            except Exception:
+                pass
+
+        def _update():
+            state["pending"] = False
+            try:
+                bbox = canvas.bbox("all")
+                view_h = canvas.winfo_height()
+                if bbox is None or view_h < 2:
+                    return
+                _apply(bbox[3] - bbox[1] > view_h + 2)
+            except Exception:
+                pass
+
+        def _schedule(_event=None):
+            if state["pending"]:
+                return
+            state["pending"] = True
+            try:
+                frame.after_idle(_update)
+            except Exception:
+                state["pending"] = False
+
+        try:
+            frame.bind("<Configure>", _schedule, add="+")
+            canvas.bind("<Configure>", _schedule, add="+")
+        except Exception:
+            pass
+        try:
+            bar.grid_remove()
+            state["shown"] = False
+        except Exception:
+            pass
+        frame._autohide_schedule = _schedule
+        _schedule()
+
+    def _schedule_scrollbar_visibility(self):
+        """Re-evaluate scrollbar visibility on all auto-hide panes."""
+        for name in ("rail_scroll", "monitor_scroll", "queue_list"):
+            try:
+                sched = getattr(getattr(self, name, None),
+                                "_autohide_schedule", None)
+                if callable(sched):
+                    sched()
+            except Exception:
+                pass
 
     def _card(self, parent, row: int):
         card = ctk.CTkFrame(parent, fg_color=FRAME_COLOR,
@@ -811,6 +943,39 @@ class ViidaazApp(ctk.CTk):
         self._paint_card_state(key)
         self._schedule_config_save()
 
+    def _refresh_pane_scrolls(self):
+        """Let both rail scrollbars settle after rows appear/disappear.
+
+        Deliberately passive (single deferred layout pass, no scroll-position
+        forcing): the panes are independent now, so a left toggle never moves
+        the right pane and there is nothing to compensate for.
+        """
+        try:
+            panes = (getattr(self, "rail_scroll", None),
+                     getattr(self, "monitor_scroll", None))
+            if all(p is None for p in panes):
+                return
+
+            def _done():
+                for pane in panes:
+                    try:
+                        if pane is not None:
+                            pane.update_idletasks()
+                    except Exception:
+                        pass
+                self._schedule_scrollbar_visibility()
+            self.after(30, _done)
+        except Exception:
+            pass
+
+    # Kept for compatibility with older call sites.
+    def _refresh_monitor_scroll(self):
+        self._refresh_pane_scrolls()
+
+    # Kept for compatibility with older call sites.
+    def _refresh_zone_scroll(self):
+        self._refresh_pane_scrolls()
+
     def _paint_card_state(self, key: str | None = None):
         keys = [key] if key else list(self._card_bodies)
         for k in keys:
@@ -823,6 +988,7 @@ class ViidaazApp(ctk.CTk):
                 self._card_chevs[k].configure(text="▾" if open_ else "▸")
             except Exception:
                 pass
+        self._refresh_zone_scroll()
 
     def _build_command_card(self):
         """Zone 1: the primary task — link in, Download pressed. Always on top."""
@@ -850,7 +1016,7 @@ class ViidaazApp(ctk.CTk):
                       command=self._paste_from_clipboard).grid(
             row=0, column=1, padx=(0, 8))
         self.download_btn = ctk.CTkButton(
-            bar, text="⬇   Download", width=160, height=48, corner_radius=10,
+            bar, text="▼   Download", width=160, height=48, corner_radius=10,
             font=ctk.CTkFont(size=16, weight="bold"),
             fg_color=ACCENT, hover_color=ACCENT_HOVER,
             text_color=ACCENT_TEXT, command=self.start_download)
@@ -931,7 +1097,7 @@ class ViidaazApp(ctk.CTk):
             body, text=self.download_dir, anchor="w",
             font=ctk.CTkFont(size=12), text_color=MUTED_TEXT,
             fg_color="#1A1A1A", corner_radius=10, height=40,
-            wraplength=330, justify="left")
+            wraplength=310, justify="left")
         self.folder_label.grid(row=0, column=0, sticky="ew",
                                padx=14, ipadx=10)
         row = ctk.CTkFrame(body, fg_color="transparent")
@@ -953,7 +1119,8 @@ class ViidaazApp(ctk.CTk):
         card = self._card(self.controls_col, 2)
         body = self._card_head(card, "cookies", "③  Cookies")
         ctk.CTkLabel(body, text="Fixes “Sign in to confirm you're not a bot”.",
-                     font=ctk.CTkFont(size=11), text_color=MUTED_TEXT).grid(
+                     font=ctk.CTkFont(size=11), text_color=MUTED_TEXT,
+                     wraplength=336, justify="left").grid(
             row=0, column=0, sticky="w", padx=18, pady=(6, 8))
         cookie_row = ctk.CTkFrame(body, fg_color="transparent")
         cookie_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 4))
@@ -974,7 +1141,8 @@ class ViidaazApp(ctk.CTk):
             row=0, column=1)
         ctk.CTkLabel(body, text="Uses your own logged-in browser session. "
                                 "Close the browser first.",
-                     font=ctk.CTkFont(size=11), text_color="#6E6E6E").grid(
+                     font=ctk.CTkFont(size=11), text_color="#6E6E6E",
+                     wraplength=336, justify="left").grid(
             row=2, column=0, sticky="w", padx=18, pady=(0, 12))
 
     def _build_progress_card(self):
@@ -1033,7 +1201,7 @@ class ViidaazApp(ctk.CTk):
         self.video_info_label = ctk.CTkLabel(
             self.vmeta, text="No video loaded yet.", anchor="w", justify="left",
             font=ctk.CTkFont(size=12), text_color=MUTED_TEXT,
-            wraplength=560)
+            wraplength=460)
         self.video_info_label.grid(row=0, column=1, sticky="ew")
         # Hidden until a pre-check fills it — saves ~80px when idle.
         self.vmeta.grid_remove()
@@ -1052,7 +1220,7 @@ class ViidaazApp(ctk.CTk):
         self.status_label = ctk.CTkLabel(
             card, text="Ready — paste a link and hit Download.",
             font=ctk.CTkFont(size=12), text_color=MUTED_TEXT,
-            wraplength=700, justify="left", anchor="w")
+            wraplength=460, justify="left", anchor="w")
         self.status_label.grid(row=5, column=0, sticky="ew",
                                padx=18, pady=(0, 12))
 
@@ -1134,6 +1302,7 @@ class ViidaazApp(ctk.CTk):
                 self.queue_card.grid_remove()
         except Exception:
             pass
+        self._refresh_zone_scroll()
 
     def _render_queue_row(self, item: dict):
         try:
@@ -1268,7 +1437,7 @@ class ViidaazApp(ctk.CTk):
         self.is_downloading = False
         self._stop_timer()
         try:
-            self.download_btn.configure(state="normal", text="⬇   Download")
+            self.download_btn.configure(state="normal", text="▼   Download")
             self.cancel_btn.configure(state="disabled")
             self.pause_btn.configure(state="disabled", text="⏸ Pause")
         except Exception:
@@ -1281,6 +1450,7 @@ class ViidaazApp(ctk.CTk):
         card = ctk.CTkFrame(self.monitor_col, fg_color=FRAME_COLOR,
                             border_color=FRAME_BORDER, border_width=1,
                             corner_radius=14)
+        self.log_card = card
         card.grid(row=2, column=0, sticky="nsew")
         card.grid_columnconfigure(0, weight=1)
         card.grid_rowconfigure(1, weight=1)
@@ -1292,8 +1462,12 @@ class ViidaazApp(ctk.CTk):
                       corner_radius=8, fg_color="#3A3A3A",
                       hover_color="#4A4A4A", font=ctk.CTkFont(size=11),
                       command=self._clear_log).grid(row=0, column=1, sticky="e")
+        # Fixed height: inside the Zone 2 scroll viewport this guarantees
+        # Activity always reserves visible space (never squeezed to zero
+        # when the video-meta row / queue card appear mid-download) and
+        # any remaining overflow is reached via the Zone 2 scrollbar.
         self.log_box = ctk.CTkTextbox(
-            card, corner_radius=10, fg_color="#1A1A1A",
+            card, corner_radius=10, fg_color="#1A1A1A", height=240,
             border_color=FRAME_BORDER, border_width=1,
             text_color="#CFCFCF", font=ctk.CTkFont(family="Consolas", size=11),
             wrap="word")
@@ -1326,12 +1500,80 @@ class ViidaazApp(ctk.CTk):
         except Exception:
             pass
 
+    def _refresh_js_badge(self):
+        name, _path = _js_runtime()
+        try:
+            self.js_badge.configure(
+                text=f"● {name} OK" if name else "● No JS",
+                text_color="#2ECC71" if name else "#E74C3C",
+            )
+        except Exception:
+            pass
+
+    def _js_runtime_dialog(self):
+        """Explain the JS-runtime warning and offer a one-click fix."""
+        name, path = _js_runtime()
+        if name:
+            messagebox.showinfo(
+                "JS runtime",
+                f"✔ {name} found:\n{path}\n\n"
+                "YouTube's player challenge can be solved, so all "
+                "formats download at full speed.")
+            return
+        text = ("yt-dlp's warning means: YouTube now requires a JavaScript "
+                "runtime to unlock some formats and full-speed streams.\n\n"
+                "Without one, downloads still work for most videos, but you "
+                "may see missing format choices, very slow speeds, or "
+                "failures on age-restricted / premium content — and future "
+                "yt-dlp versions may stop working without it.\n\n"
+                "Fix: install Deno (free, ~30s). Restart viidaaz after.")
+        if sys.platform.startswith("win"):
+            if messagebox.askyesno("No JS runtime found",
+                                   text + "\n\nInstall Deno now via winget?"):
+                self.log("▼ Installing Deno (JS runtime) via winget…")
+                threading.Thread(target=self._install_deno_runtime,
+                                 daemon=True).start()
+        elif sys.platform == "darwin":
+            messagebox.showinfo("No JS runtime found",
+                                text + "\n\nTerminal: brew install deno")
+        else:
+            messagebox.showinfo(
+                "No JS runtime found",
+                text + "\n\nTerminal:\n"
+                "curl -fsSL https://deno.land/install.sh | sh")
+
+    def _install_deno_runtime(self):
+        try:
+            proc = subprocess.run(
+                ["winget", "install", "--exact", "--id", "DenoLand.Deno",
+                 "--silent", "--accept-package-agreements",
+                 "--accept-source-agreements"],
+                capture_output=True, text=True, timeout=300)
+            ok = proc.returncode == 0
+            self._log_from_thread(
+                ("✔ Deno installed — restart viidaaz so it lands on PATH."
+                 if ok else
+                 f"❌ Deno install failed (exit {proc.returncode}). "
+                 "Try manually: winget install DenoLand.Deno"))
+        except FileNotFoundError:
+            self.after(0, lambda: messagebox.showwarning(
+                "winget not found",
+                "winget isn't available. Install Deno from deno.land, "
+                "then restart viidaaz."))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._log_from_thread(f"❌ Deno install failed: {exc}")
+            return
+        self.after(0, self._refresh_js_badge)
+
     def _startup_checks(self):
         """Log one-time environment hints (JS runtime for full formats)."""
-        if shutil.which("deno") is None:
+        name, _path = _js_runtime()
+        if name is None:
             self.after(500, lambda: self.log(
-                "ℹ No Deno JS runtime found — some YouTube formats may be "
-                "missing. Install it: winget install DenoLand.Deno"))
+                "ℹ No JS runtime (Deno/Node) found — some YouTube formats "
+                "may be missing or slow. Click the red ● No JS badge "
+                "up top to fix it in one click."))
         exe = _ffmpeg_exe()
         if exe:
             self.after(600, lambda: self.log(f"ℹ FFmpeg ready: {exe}"))
@@ -1364,26 +1606,27 @@ class ViidaazApp(ctk.CTk):
         self._side_by_side = want_side
         # detach both panes, then re-grid in the right arrangement
         try:
-            self.controls_col.grid_forget()
-            self.monitor_col.grid_forget()
+            self.rail_scroll.grid_forget()
+            self.monitor_scroll.grid_forget()
         except Exception:
             pass
         if want_side:
-            self.split.grid_columnconfigure(0, minsize=400)
+            self.split.grid_columnconfigure(0, weight=0, minsize=372)
             self.split.grid_columnconfigure(1, weight=1)
             self.split.grid_rowconfigure(0, weight=1)
             self.split.grid_rowconfigure(1, weight=0)
-            self.controls_col.grid(row=0, column=0, sticky="nsew",
-                                   padx=(0, 12), pady=0)
-            self.monitor_col.grid(row=0, column=1, sticky="nsew")
+            self.rail_scroll.grid(row=0, column=0, sticky="nsew",
+                                  padx=(0, 12), pady=0)
+            self.monitor_scroll.grid(row=0, column=1, sticky="nsew")
         else:
             self.split.grid_columnconfigure(0, weight=1)
             self.split.grid_columnconfigure(1, weight=0)
             self.split.grid_rowconfigure(0, weight=0)
             self.split.grid_rowconfigure(1, weight=1)
-            self.controls_col.grid(row=0, column=0, sticky="ew",
-                                   padx=0, pady=(0, 12))
-            self.monitor_col.grid(row=1, column=0, sticky="nsew")
+            self.rail_scroll.grid(row=0, column=0, sticky="ew",
+                                  padx=0, pady=(0, 12))
+            self.monitor_scroll.grid(row=1, column=0, sticky="nsew")
+        self._refresh_pane_scrolls()
 
     # ------------------------------------------------------------------
     # Logging (thread-safe)
@@ -2321,6 +2564,7 @@ class ViidaazApp(ctk.CTk):
                 self._paint_thumbnail(vid)
         except Exception:
             pass
+        self._refresh_zone_scroll()
 
     def _clear_video_meta(self):
         try:
@@ -2330,6 +2574,7 @@ class ViidaazApp(ctk.CTk):
             self.video_info_label.configure(text="No video loaded yet.")
         except Exception:
             pass
+        self._refresh_zone_scroll()
 
     # -- drag & drop (.url / .txt files, or any file holding a link) ------
     def _hook_dropfiles(self):
@@ -2448,7 +2693,7 @@ class ViidaazApp(ctk.CTk):
         text += "\nDownload and install it now? The app will exit."
         if not messagebox.askyesno("Update available", text):
             return
-        self.log(f"⬇ Downloading update {tag}…")
+            self.log(f"▼ Downloading update {tag}…")
         threading.Thread(target=self._download_and_install_update,
                          args=(tag, asset_url), daemon=True).start()
 
