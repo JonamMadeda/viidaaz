@@ -46,18 +46,19 @@ FORMAT_OPTIONS = ["Video (MP4)", "Audio Only (MP3)"]
 COOKIE_OPTIONS = ["Off", "Chrome", "Edge", "Firefox", "Brave", "cookies.txt file…"]
 STRATEGY_OPTIONS = ["Auto (recommended)", "Web (best quality)",
                     "Android (bot-check bypass)", "iOS", "TV"]
-# Mobile/TV clients reach YouTube through different endpoints — when the
-# default web client is 429/bot-blocked, Android often still works
-# (at reduced max quality, ~720p).
+# Mobile/TV clients reach YouTube through different endpoints — try yt-dlp's
+# built-in "default" client selection first (it tracks YouTube's latest
+# working anonymous and signed-in clients automatically), then fall back to
+# individual clients when needed.
 STRATEGY_CLIENTS = {
-    "Auto (recommended)": ["web", "android", "ios", "tv"],
+    "Auto (recommended)": ["default", "web", "android", "ios", "tv"],
     "Web (best quality)": ["web"],
     "Android (bot-check bypass)": ["android"],
     "iOS": ["ios"],
     "TV": ["tv"],
 }
 
-APP_VERSION = "v2.7"
+APP_VERSION = "v2.9"
 
 # Auto-update source: latest GitHub release + Setup asset below.
 GITHUB_OWNER = "JonamMadeda"
@@ -319,7 +320,6 @@ class ViidaazApp(ctk.CTk):
         self._pulse_after_id = None
         self._last_downloaded_file = None
         self._active_client = None  # winning YouTube client from pre-flight
-        self._side_by_side = True
         self._resize_after_id = None
         # Queue state (feature: download queue)
         self.queue = []
@@ -330,13 +330,14 @@ class ViidaazApp(ctk.CTk):
         self._log_pristine = True
         self._last_error = ""
         self._save_after_id = None
-        # Collapsible settings cards (rail always fits: collapse unused ones).
-        # Only Output starts open — Destination/Cookies expand on demand and
-        # the choice persists, so short viewports never clip content.
-        self._card_bodies = {}
-        self._card_chevs = {}
-        self._card_state = {"output": True, "destination": False,
-                            "cookies": False}
+        self._copy_feedback_after_id = None
+        # Download option vars (initialized before UI so Settings modal and
+        # quick bar stay in sync).
+        self.format_var = tk.StringVar(value=FORMAT_OPTIONS[0])
+        self.quality_var = tk.StringVar(value=QUALITY_OPTIONS[0])
+        self.strategy_var = tk.StringVar(value=STRATEGY_OPTIONS[0])
+        self.cookie_var = tk.StringVar(value=COOKIE_OPTIONS[0])
+        self.cookies_file = None
 
         # Root: header / content / footer
         self.grid_columnconfigure(0, weight=1)
@@ -491,23 +492,19 @@ class ViidaazApp(ctk.CTk):
         dd = c.get("download_dir")
         if dd and os.path.isdir(dd):
             self.download_dir = dd
-            try:
-                self.folder_label.configure(text=dd)
-                self.footer_right.configure(text=dd)
-            except Exception:
-                pass
-        saved_cards = c.get("cards")
-        if isinstance(saved_cards, dict):
-            for key in self._card_state:
-                if isinstance(saved_cards.get(key), bool):
-                    self._card_state[key] = saved_cards[key]
-        self._paint_card_state()
+            self._update_folder_displays(dd)
+        self._update_strategy_pill()
         for var in (self.format_var, self.quality_var, self.strategy_var,
                     self.cookie_var):
             try:
                 var.trace_add("write", lambda *_a: self._schedule_config_save())
             except Exception:
                 pass
+        try:
+            self.strategy_var.trace_add(
+                "write", lambda *_a: self._update_strategy_pill())
+        except Exception:
+            pass
 
     def _schedule_config_save(self):
         if self._save_after_id:
@@ -530,7 +527,6 @@ class ViidaazApp(ctk.CTk):
                 "cookies_file": self.cookies_file,
                 "download_dir": self.download_dir,
                 "appearance": self._appearance,
-                "cards": dict(self._card_state),
             })
         except Exception:
             pass
@@ -685,12 +681,11 @@ class ViidaazApp(ctk.CTk):
             self._guard_busy = False
 
     # ------------------------------------------------------------------
-    # Layout: header / two-pane content / footer
+    # Layout: header / single-column prioritized workspace / footer
     # ------------------------------------------------------------------
     def _build_header(self):
-        # Same charcoal as the app background — one continuous surface,
-        # separated from content only by the orange rule below.
-        bar = ctk.CTkFrame(self, fg_color=BG_COLOR, corner_radius=0, height=66)
+        # Continuous surface separated from content by the orange rule below.
+        bar = ctk.CTkFrame(self, fg_color=BG_COLOR, corner_radius=0, height=62)
         self.header_bar = bar
         bar.grid(row=0, column=0, sticky="ew")
         bar.grid_columnconfigure(0, weight=1)
@@ -703,9 +698,9 @@ class ViidaazApp(ctk.CTk):
             from PIL import Image as _PILImage
             _png = _resource_path(os.path.join("assets", "viidaaz.png"))
             if os.path.exists(_png):
-                _pil = _PILImage.open(_png).resize((36, 36))
+                _pil = _PILImage.open(_png).resize((34, 34))
                 self._header_icon = ctk.CTkImage(
-                    light_image=_pil, dark_image=_pil, size=(34, 34))
+                    light_image=_pil, dark_image=_pil, size=(32, 32))
                 ctk.CTkLabel(left, image=self._header_icon,
                              text="").grid(row=0, column=0, sticky="w",
                                            padx=(0, 10))
@@ -716,48 +711,53 @@ class ViidaazApp(ctk.CTk):
             _logo_col = 0
         ctk.CTkLabel(
             left, text="viidaaz",
-            font=ctk.CTkFont(family="Segoe UI", size=26, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold"),
             text_color=ACCENT,
         ).grid(row=0, column=_logo_col, sticky="w")
         ctk.CTkLabel(
-            left, text="Clean, fast YouTube downloads  •  MP4 & MP3",
+            left, text="YouTube Downloader  •  MP4 & MP3",
             font=ctk.CTkFont(size=12), text_color=MUTED_TEXT,
-        ).grid(row=0, column=_logo_col + 1, sticky="w", padx=(14, 0), pady=(6, 0))
+        ).grid(row=0, column=_logo_col + 1, sticky="w", padx=(12, 0), pady=(4, 0))
 
         right = ctk.CTkFrame(bar, fg_color="transparent")
         right.grid(row=0, column=1, sticky="e", padx=20)
         self.theme_btn = ctk.CTkButton(
-            right, text="🌙", width=38, height=30, corner_radius=8,
+            right, text="🌙", width=36, height=30, corner_radius=8,
             fg_color="#1A1A1A", hover_color="#3A3A3A",
             text_color=MAIN_TEXT, font=ctk.CTkFont(size=14),
             command=self.toggle_theme,
         )
-        self.theme_btn.grid(row=0, column=0, padx=(0, 10))
+        self.theme_btn.grid(row=0, column=0, padx=(0, 8))
         self.ffmpeg_badge = ctk.CTkLabel(
-            right, text="● FFmpeg", font=ctk.CTkFont(size=12, weight="bold"),
+            right, text="● FFmpeg", font=ctk.CTkFont(size=11, weight="bold"),
             text_color=MUTED_TEXT, fg_color="#1A1A1A",
-            corner_radius=8, width=110, height=30,
+            corner_radius=8, width=102, height=30,
         )
-        self.ffmpeg_badge.grid(row=0, column=1, padx=(0, 10))
+        self.ffmpeg_badge.grid(row=0, column=1, padx=(0, 8))
         self.js_badge = ctk.CTkLabel(
-            right, text="● JS", font=ctk.CTkFont(size=12, weight="bold"),
+            right, text="● JS", font=ctk.CTkFont(size=11, weight="bold"),
             text_color=MUTED_TEXT, fg_color="#1A1A1A",
-            corner_radius=8, width=96, height=30,
+            corner_radius=8, width=88, height=30,
         )
-        self.js_badge.grid(row=0, column=2, padx=(0, 10))
-        # Click for JS-runtime status / one-click Deno install.
+        self.js_badge.grid(row=0, column=2, padx=(0, 8))
         try:
             self.js_badge.configure(cursor="hand2")
             self.js_badge.bind(
                 "<Button-1>", lambda _e: self._js_runtime_dialog())
         except Exception:
             pass
+        self.settings_btn = ctk.CTkButton(
+            right, text="⚙  Settings", width=102, height=30, corner_radius=8,
+            fg_color="#3A3A3A", hover_color="#4A4A4A",
+            text_color=MAIN_TEXT, font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_settings_dialog,
+        )
+        self.settings_btn.grid(row=0, column=3, padx=(0, 10))
         self.version_label = ctk.CTkLabel(
             right, text=APP_VERSION, font=ctk.CTkFont(size=12),
             text_color=MUTED_TEXT,
         )
-        self.version_label.grid(row=0, column=3)
-        # Click the version to check for updates (auto-checked at startup).
+        self.version_label.grid(row=0, column=4)
         try:
             self.version_label.configure(cursor="hand2")
             self.version_label.bind(
@@ -769,77 +769,28 @@ class ViidaazApp(ctk.CTk):
                      corner_radius=0).grid(row=0, column=0, sticky="sew")
 
     def _build_content(self):
-        # Hierarchy: 1) command deck (always visible) 2) settings + monitor
+        # Single-column full-width hierarchy (zero blank side column):
+        #   Row 0: Command & Quick Controls (URL + Download + essential opts)
+        #   Row 1: Status (progress bar, steps, thumbnail/meta, ETA)
+        #   Row 2: Queue (auto-hidden when empty)
+        #   Row 3: Activity & Logs (expands to fill all remaining height)
         self.content = ctk.CTkFrame(self, fg_color=BG_COLOR)
-        self.content.grid(row=1, column=0, sticky="nsew", padx=16, pady=12)
+        self.content.grid(row=1, column=0, sticky="nsew", padx=18, pady=12)
         self.content.grid_columnconfigure(0, weight=1)
-        self.content.grid_rowconfigure(1, weight=1)
+        self.content.grid_rowconfigure(3, weight=1, minsize=180)
+        # Alias used by progress/queue/log cards
+        self.monitor_col = self.content
 
-        # ---- Zone 1: command deck — link + primary action, never hidden ----
         self._build_command_card()
-
-        # ---- Zone 2: settings rail + monitor ----
-        # Independent panes with HARD widths: each rail lives in a
-        # fixed-width scroll container whose canvas forces the inner width,
-        # so no child (unwrapped label, wide option menu) can ever stretch
-        # the column and shove the other pane. A rail scrollbar only ever
-        # appears if that rail itself overflows vertically.
-        self.split = ctk.CTkFrame(self.content, fg_color="transparent")
-        self.split.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
-        self.split.grid_columnconfigure(0, weight=0, minsize=372)
-        self.split.grid_columnconfigure(1, weight=1)
-        self.split.grid_rowconfigure(0, weight=1)
-
-        # Settings rail — width is capped by the container, never by content.
-        self.rail_scroll = ctk.CTkScrollableFrame(
-            self.split, fg_color="transparent", corner_radius=0,
-            border_width=0, width=372,
-            scrollbar_button_color="#3A3A3A",
-            scrollbar_button_hover_color=ACCENT)
-        self.rail_scroll.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        self.controls_col = ctk.CTkFrame(self.rail_scroll,
-                                         fg_color="transparent")
-        self.controls_col.pack(fill="both", expand=True)
-        self.controls_col.grid_columnconfigure(0, weight=1)
-
-        self._build_output_card()
-        self._build_destination_card()
-        self._build_cookies_card()
-
-        # Right monitor — the ONLY Zone 2 scrollbar lives here, so Status /
-        # Queue / Activity scroll as one pane without moving the left rail.
-        self.monitor_scroll = ctk.CTkScrollableFrame(
-            self.split, fg_color="transparent", corner_radius=0,
-            border_width=0, scrollbar_button_color="#3A3A3A",
-            scrollbar_button_hover_color=ACCENT)
-        self.monitor_scroll.grid(row=0, column=1, sticky="nsew")
-        self.monitor_col = ctk.CTkFrame(self.monitor_scroll,
-                                        fg_color="transparent")
-        self.monitor_col.pack(fill="both", expand=True)
-        self.monitor_col.grid_columnconfigure(0, weight=1)
-        # minsize keeps Activity reserving space even when the video-meta
-        # row and queue card pop in mid-download; extra overflow scrolls.
-        self.monitor_col.grid_rowconfigure(2, weight=1, minsize=300)
-
         self._build_progress_card()
         self._build_queue_card()
         self._build_log_card()
 
-        # Scrollbars stay hidden until their pane actually overflows.
-        # (The Activity textbox already does this natively.)
-        for _pane in (self.rail_scroll, self.monitor_scroll,
-                      self.queue_list):
-            self._autohide_scrollbar(_pane)
-
+        self._autohide_scrollbar(self.queue_list)
         self._title_lookup_after_id = None
 
     def _autohide_scrollbar(self, frame):
-        """Show a CTkScrollableFrame's scrollbar only on overflow.
-
-        Compares canvas content height vs viewport height on every layout
-        pass (coalesced via after_idle). Only acts on state changes, so no
-        show/hide oscillation is possible.
-        """
+        """Show a CTkScrollableFrame's scrollbar only on overflow."""
         try:
             bar = frame._scrollbar
             canvas = frame._parent_canvas
@@ -900,256 +851,298 @@ class ViidaazApp(ctk.CTk):
         _schedule()
 
     def _schedule_scrollbar_visibility(self):
-        """Re-evaluate scrollbar visibility on all auto-hide panes."""
-        for name in ("rail_scroll", "monitor_scroll", "queue_list"):
-            try:
-                sched = getattr(getattr(self, name, None),
-                                "_autohide_schedule", None)
-                if callable(sched):
-                    sched()
-            except Exception:
-                pass
-
-    def _card(self, parent, row: int):
-        card = ctk.CTkFrame(parent, fg_color=FRAME_COLOR,
-                            border_color=FRAME_BORDER, border_width=1,
-                            corner_radius=14)
-        card.grid(row=row, column=0, sticky="ew", pady=(0, 8))
-        card.grid_columnconfigure(0, weight=1)
-        return card
-
-    def _card_head(self, card, key: str, title_text: str):
-        """Collapsible card header; returns the body frame for content rows."""
-        head = ctk.CTkFrame(card, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 2))
-        head.grid_columnconfigure(1, weight=1)
-        chev = ctk.CTkButton(head, text="▾", width=30, height=26,
-                             corner_radius=7, fg_color="transparent",
-                             hover_color="#3A3A3A", text_color=MUTED_TEXT,
-                             font=ctk.CTkFont(size=13),
-                             command=lambda: self._toggle_card(key))
-        chev.grid(row=0, column=0)
-        _section_title(head, title_text).grid(row=0, column=1, sticky="w",
-                                             padx=(4, 0))
-        body = ctk.CTkFrame(card, fg_color="transparent")
-        body.grid(row=1, column=0, sticky="ew")
-        body.grid_columnconfigure(0, weight=1)
-        self._card_bodies[key] = body
-        self._card_chevs[key] = chev
-        return body
-
-    def _toggle_card(self, key: str):
-        self._card_state[key] = not self._card_state.get(key, True)
-        self._paint_card_state(key)
-        self._schedule_config_save()
-
-    def _refresh_pane_scrolls(self):
-        """Let both rail scrollbars settle after rows appear/disappear.
-
-        Deliberately passive (single deferred layout pass, no scroll-position
-        forcing): the panes are independent now, so a left toggle never moves
-        the right pane and there is nothing to compensate for.
-        """
         try:
-            panes = (getattr(self, "rail_scroll", None),
-                     getattr(self, "monitor_scroll", None))
-            if all(p is None for p in panes):
-                return
-
-            def _done():
-                for pane in panes:
-                    try:
-                        if pane is not None:
-                            pane.update_idletasks()
-                    except Exception:
-                        pass
-                self._schedule_scrollbar_visibility()
-            self.after(30, _done)
+            sched = getattr(getattr(self, "queue_list", None),
+                            "_autohide_schedule", None)
+            if callable(sched):
+                sched()
         except Exception:
             pass
 
-    # Kept for compatibility with older call sites.
+    def _refresh_pane_scrolls(self):
+        try:
+            self.after(30, self._schedule_scrollbar_visibility)
+        except Exception:
+            pass
+
     def _refresh_monitor_scroll(self):
         self._refresh_pane_scrolls()
 
-    # Kept for compatibility with older call sites.
     def _refresh_zone_scroll(self):
         self._refresh_pane_scrolls()
 
-    def _paint_card_state(self, key: str | None = None):
-        keys = [key] if key else list(self._card_bodies)
-        for k in keys:
-            open_ = self._card_state.get(k, True)
-            try:
-                if open_:
-                    self._card_bodies[k].grid()
-                else:
-                    self._card_bodies[k].grid_remove()
-                self._card_chevs[k].configure(text="▾" if open_ else "▸")
-            except Exception:
-                pass
-        self._refresh_zone_scroll()
+    @staticmethod
+    def _short_folder(path: str, limit: int = 34) -> str:
+        if not path or len(path) <= limit:
+            return path
+        return "…" + path[-(limit - 1):]
+
+    def _update_folder_displays(self, path: str):
+        short = self._short_folder(path)
+        try:
+            self.folder_label.configure(text=short)
+        except Exception:
+            pass
+        try:
+            self.footer_right.configure(text=path)
+        except Exception:
+            pass
+
+    def _update_strategy_pill(self):
+        try:
+            val = self.strategy_var.get().split(" ")[0]
+            self.strategy_pill.configure(text=f"Strategy: {val}  ⚙")
+        except Exception:
+            pass
 
     def _build_command_card(self):
-        """Zone 1: the primary task — link in, Download pressed. Always on top."""
+        """Hero card: link input, primary CTA, title preview, and always-visible
+        essential options (Format, Quality, Cookies, Save folder)."""
         card = ctk.CTkFrame(self.content, fg_color=FRAME_COLOR,
                             border_color=ACCENT, border_width=1,
                             corner_radius=14)
-        card.grid(row=0, column=0, sticky="ew")
+        card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         card.grid_columnconfigure(0, weight=1)
         self.command_card = card
-        _section_title(card, "Download").grid(
-            row=0, column=0, sticky="w", padx=18, pady=(10, 6))
 
+        # Header row: section title + subtle active strategy pill
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=18, pady=(10, 4))
+        head.grid_columnconfigure(0, weight=1)
+        _section_title(head, "Download").grid(row=0, column=0, sticky="w")
+        self.strategy_pill = ctk.CTkButton(
+            head, text="Strategy: Auto  ⚙", height=24, corner_radius=7,
+            fg_color="transparent", hover_color="#3A3A3A",
+            text_color=MUTED_TEXT, font=ctk.CTkFont(size=11),
+            command=self._open_settings_dialog)
+        self.strategy_pill.grid(row=0, column=1, sticky="e")
+
+        # Primary URL action row
         bar = ctk.CTkFrame(card, fg_color="transparent")
-        bar.grid(row=1, column=0, sticky="ew", padx=14)
+        bar.grid(row=1, column=0, sticky="ew", padx=16)
         bar.grid_columnconfigure(0, weight=1)
         self.url_entry = ctk.CTkEntry(
-            bar, placeholder_text="Paste YouTube link here...",
-            height=48, corner_radius=10, fg_color="#1A1A1A",
+            bar, placeholder_text="Paste YouTube link here…",
+            height=46, corner_radius=10, fg_color="#1A1A1A",
             border_color=FRAME_BORDER, text_color=MAIN_TEXT,
             placeholder_text_color="#7A7A7A", font=ctk.CTkFont(size=14))
         self.url_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        ctk.CTkButton(bar, text="Paste", width=84, height=48,
+        ctk.CTkButton(bar, text="Paste", width=78, height=46,
                       corner_radius=10, fg_color="#3A3A3A",
                       hover_color="#4A4A4A", text_color=MAIN_TEXT,
                       command=self._paste_from_clipboard).grid(
             row=0, column=1, padx=(0, 8))
         self.download_btn = ctk.CTkButton(
-            bar, text="▼   Download", width=160, height=48, corner_radius=10,
-            font=ctk.CTkFont(size=16, weight="bold"),
+            bar, text="▼   Download", width=156, height=46, corner_radius=10,
+            font=ctk.CTkFont(size=15, weight="bold"),
             fg_color=ACCENT, hover_color=ACCENT_HOVER,
             text_color=ACCENT_TEXT, command=self.start_download)
         self.download_btn.grid(row=0, column=2, padx=(0, 8))
-        ctk.CTkButton(bar, text="＋ Queue", width=100, height=48,
+        ctk.CTkButton(bar, text="＋ Queue", width=96, height=46,
                       corner_radius=10, font=ctk.CTkFont(size=13),
                       fg_color="#3A3A3A", hover_color="#4A4A4A",
                       text_color=MAIN_TEXT,
                       command=self.enqueue_current).grid(
             row=0, column=3, padx=(0, 8))
         self.cancel_btn = ctk.CTkButton(
-            bar, text="Cancel", width=96, height=48, corner_radius=10,
+            bar, text="Cancel", width=88, height=46, corner_radius=10,
             font=ctk.CTkFont(size=13, weight="bold"),
             fg_color="#3A3A3A", hover_color="#5A2A2A",
             text_color=MAIN_TEXT, state="disabled",
             command=self.cancel_download)
         self.cancel_btn.grid(row=0, column=4)
 
-        # Live video-title preview sits with the link it describes
+        # Live video-title preview
         self.title_label = ctk.CTkLabel(
             card, text="Paste a link to preview the video title here.",
             font=ctk.CTkFont(size=12), text_color=MUTED_TEXT,
-            wraplength=900, justify="left", anchor="w")
+            wraplength=920, justify="left", anchor="w")
         self.title_label.grid(row=2, column=0, sticky="ew",
-                              padx=18, pady=(6, 10))
+                              padx=18, pady=(5, 8))
+
+        # Subtle separator before quick controls
+        ctk.CTkFrame(card, height=1, fg_color=FRAME_BORDER,
+                     corner_radius=0).grid(row=3, column=0, sticky="ew",
+                                            padx=16)
+
+        # Always-visible quick controls bar (no collapsed cards!)
+        ctrl = ctk.CTkFrame(card, fg_color="transparent")
+        ctrl.grid(row=4, column=0, sticky="ew", padx=16, pady=(8, 11))
+        ctrl.grid_columnconfigure(6, weight=1)
+
+        ctk.CTkLabel(ctrl, text="Format", font=ctk.CTkFont(size=11),
+                     text_color=MUTED_TEXT).grid(row=0, column=0, padx=(0, 6))
+        ctk.CTkOptionMenu(ctrl, variable=self.format_var,
+                          values=FORMAT_OPTIONS, width=152, height=34,
+                          corner_radius=8, fg_color="#1A1A1A",
+                          button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+                          text_color=MAIN_TEXT,
+                          font=ctk.CTkFont(size=12)).grid(
+            row=0, column=1, padx=(0, 12))
+
+        ctk.CTkLabel(ctrl, text="Quality", font=ctk.CTkFont(size=11),
+                     text_color=MUTED_TEXT).grid(row=0, column=2, padx=(0, 6))
+        ctk.CTkOptionMenu(ctrl, variable=self.quality_var,
+                          values=QUALITY_OPTIONS, width=148, height=34,
+                          corner_radius=8, fg_color="#1A1A1A",
+                          button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+                          text_color=MAIN_TEXT,
+                          font=ctk.CTkFont(size=12)).grid(
+            row=0, column=3, padx=(0, 12))
+
+        ctk.CTkLabel(ctrl, text="Cookies", font=ctk.CTkFont(size=11),
+                     text_color=MUTED_TEXT).grid(row=0, column=4, padx=(0, 6))
+        ctk.CTkOptionMenu(ctrl, variable=self.cookie_var,
+                          values=COOKIE_OPTIONS, width=136, height=34,
+                          corner_radius=8, fg_color="#1A1A1A",
+                          button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+                          text_color=MAIN_TEXT,
+                          font=ctk.CTkFont(size=12)).grid(
+            row=0, column=5, padx=(0, 12))
+
+        dest = ctk.CTkFrame(ctrl, fg_color="transparent")
+        dest.grid(row=0, column=6, sticky="e")
+        ctk.CTkLabel(dest, text="Save to", font=ctk.CTkFont(size=11),
+                     text_color=MUTED_TEXT).grid(row=0, column=0, padx=(0, 6))
+        self.folder_label = ctk.CTkLabel(
+            dest, text=self._short_folder(self.download_dir), anchor="w",
+            font=ctk.CTkFont(size=11), text_color=MAIN_TEXT,
+            fg_color="#1A1A1A", corner_radius=8, height=34, padx=10)
+        self.folder_label.grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(dest, text="Browse…", width=78, height=34,
+                      corner_radius=8, fg_color="#3A3A3A",
+                      hover_color="#4A4A4A", text_color=MAIN_TEXT,
+                      font=ctk.CTkFont(size=12),
+                      command=self.choose_folder).grid(
+            row=0, column=2, padx=(0, 6))
+        ctk.CTkButton(dest, text="Open", width=62, height=34,
+                      corner_radius=8, fg_color="#3A3A3A",
+                      hover_color=ACCENT_HOVER, text_color=MAIN_TEXT,
+                      font=ctk.CTkFont(size=12),
+                      command=self.open_download_folder).grid(row=0, column=3)
+
         self.url_entry.bind("<KeyRelease>",
                             lambda _e: self._schedule_title_lookup())
-        # Keyboard flow: Enter downloads, Ctrl+V pastes, Esc cancels.
         self.url_entry.bind("<Return>", lambda _e: self.start_download())
         self.url_entry.bind("<Control-v>", self._paste_key)
         self.bind("<Escape>", lambda _e: self.cancel_download())
 
-    def _build_output_card(self):
-        card = self._card(self.controls_col, 0)
-        body = self._card_head(card, "output", "①  Output")
-        grid = ctk.CTkFrame(body, fg_color="transparent")
-        grid.grid(row=0, column=0, sticky="ew", padx=14, pady=(6, 8))
-        grid.grid_columnconfigure((0, 1), weight=1)
-        ctk.CTkLabel(grid, text="Format", font=ctk.CTkFont(size=12),
-                     text_color=MUTED_TEXT).grid(
-            row=0, column=0, sticky="w", pady=(0, 4))
-        ctk.CTkLabel(grid, text="Quality", font=ctk.CTkFont(size=12),
-                     text_color=MUTED_TEXT).grid(
-            row=0, column=1, sticky="w", padx=(10, 0), pady=(0, 4))
-        self.format_var = tk.StringVar(value=FORMAT_OPTIONS[0])
-        self.quality_var = tk.StringVar(value=QUALITY_OPTIONS[0])
-        ctk.CTkOptionMenu(grid, variable=self.format_var,
-                          values=FORMAT_OPTIONS, height=38, corner_radius=10,
-                          fg_color="#1A1A1A", button_color=ACCENT,
-                          button_hover_color=ACCENT_HOVER,
-                          text_color=MAIN_TEXT,
-                          font=ctk.CTkFont(size=13)).grid(
-            row=1, column=0, sticky="ew")
-        ctk.CTkOptionMenu(grid, variable=self.quality_var,
-                          values=QUALITY_OPTIONS, height=38, corner_radius=10,
-                          fg_color="#1A1A1A", button_color=ACCENT,
-                          button_hover_color=ACCENT_HOVER,
-                          text_color=MAIN_TEXT,
-                          font=ctk.CTkFont(size=13)).grid(
-            row=1, column=1, sticky="ew", padx=(10, 0))
-        # Download strategy: which YouTube client to request videos through.
-        ctk.CTkLabel(body, text="Strategy", font=ctk.CTkFont(size=12),
-                     text_color=MUTED_TEXT).grid(
-            row=1, column=0, sticky="w", padx=18, pady=(6, 4))
-        self.strategy_var = tk.StringVar(value=STRATEGY_OPTIONS[0])
-        ctk.CTkOptionMenu(body, variable=self.strategy_var,
-                          values=STRATEGY_OPTIONS, height=38, corner_radius=10,
-                          fg_color="#1A1A1A", button_color=ACCENT,
-                          button_hover_color=ACCENT_HOVER,
-                          text_color=MAIN_TEXT,
-                          font=ctk.CTkFont(size=13)).grid(
-            row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+    def _open_settings_dialog(self):
+        """Modal for less-frequent / advanced settings and diagnostics."""
+        try:
+            pal = self._pal()
+            dlg = ctk.CTkToplevel(self)
+            dlg.title("Settings — viidaaz")
+            dlg.geometry("500x430")
+            dlg.minsize(460, 390)
+            dlg.configure(fg_color=pal["bg"])
+            try:
+                dlg.transient(self)
+                dlg.grab_set()
+            except Exception:
+                pass
+            dlg.grid_columnconfigure(0, weight=1)
 
-    def _build_destination_card(self):
-        card = self._card(self.controls_col, 1)
-        body = self._card_head(card, "destination", "②  Destination")
-        self.folder_label = ctk.CTkLabel(
-            body, text=self.download_dir, anchor="w",
-            font=ctk.CTkFont(size=12), text_color=MUTED_TEXT,
-            fg_color="#1A1A1A", corner_radius=10, height=40,
-            wraplength=310, justify="left")
-        self.folder_label.grid(row=0, column=0, sticky="ew",
-                               padx=14, ipadx=10)
-        row = ctk.CTkFrame(body, fg_color="transparent")
-        row.grid(row=1, column=0, sticky="ew", padx=14, pady=(6, 10))
-        row.grid_columnconfigure((0, 1), weight=1)
-        ctk.CTkButton(row, text="Browse…", height=36, corner_radius=9,
-                      fg_color="#3A3A3A", hover_color="#4A4A4A",
-                      text_color=MAIN_TEXT,
-                      command=self.choose_folder).grid(
-            row=0, column=0, sticky="ew", padx=(0, 5))
-        ctk.CTkButton(row, text="Open Folder", height=36, corner_radius=9,
-                      fg_color="#3A3A3A", hover_color=ACCENT_HOVER,
-                      text_color=MAIN_TEXT,
-                      command=self.open_download_folder).grid(
-            row=0, column=1, sticky="ew", padx=(5, 0))
+            ctk.CTkLabel(
+                dlg, text="⚙  Settings & Advanced", anchor="w",
+                font=ctk.CTkFont(size=17, weight="bold"),
+                text_color=pal["main"]).grid(
+                row=0, column=0, sticky="w", padx=20, pady=(16, 10))
 
-    def _build_cookies_card(self):
-        """③ Cookies — bot-check bypass lives with the other settings."""
-        card = self._card(self.controls_col, 2)
-        body = self._card_head(card, "cookies", "③  Cookies")
-        ctk.CTkLabel(body, text="Fixes “Sign in to confirm you're not a bot”.",
-                     font=ctk.CTkFont(size=11), text_color=MUTED_TEXT,
-                     wraplength=336, justify="left").grid(
-            row=0, column=0, sticky="w", padx=18, pady=(6, 8))
-        cookie_row = ctk.CTkFrame(body, fg_color="transparent")
-        cookie_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 4))
-        cookie_row.grid_columnconfigure(0, weight=1)
-        self.cookie_var = tk.StringVar(value=COOKIE_OPTIONS[0])
-        self.cookies_file = None
-        ctk.CTkOptionMenu(cookie_row, variable=self.cookie_var,
-                          values=COOKIE_OPTIONS, height=38, corner_radius=10,
-                          fg_color="#1A1A1A", button_color=ACCENT,
-                          button_hover_color=ACCENT_HOVER,
-                          text_color=MAIN_TEXT,
-                          font=ctk.CTkFont(size=13)).grid(
-            row=0, column=0, sticky="ew", padx=(0, 6))
-        ctk.CTkButton(cookie_row, text="File…", width=76, height=38,
-                      corner_radius=10, fg_color="#3A3A3A",
-                      hover_color="#4A4A4A", text_color=MAIN_TEXT,
-                      command=self.choose_cookies_file).grid(
-            row=0, column=1)
-        ctk.CTkLabel(body, text="Uses your own logged-in browser session. "
-                                "Close the browser first.",
-                     font=ctk.CTkFont(size=11), text_color="#6E6E6E",
-                     wraplength=336, justify="left").grid(
-            row=2, column=0, sticky="w", padx=18, pady=(0, 12))
+            # Card 1: Download Strategy & Cookies file
+            adv = ctk.CTkFrame(dlg, fg_color=pal["card"],
+                               border_color=pal["border"], border_width=1,
+                               corner_radius=12)
+            adv.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 12))
+            adv.grid_columnconfigure(0, weight=1)
+            _section_title(adv, "YouTube Client Strategy").grid(
+                row=0, column=0, sticky="w", padx=16, pady=(12, 4))
+            ctk.CTkOptionMenu(
+                adv, variable=self.strategy_var, values=STRATEGY_OPTIONS,
+                height=36, corner_radius=9, fg_color=pal["field"],
+                button_color=pal["accent"],
+                button_hover_color=pal["accent_hover"],
+                text_color=pal["main"],
+                font=ctk.CTkFont(size=13)).grid(
+                row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+
+            _section_title(adv, "Cookies File (cookies.txt)").grid(
+                row=2, column=0, sticky="w", padx=16, pady=(4, 4))
+            cf_row = ctk.CTkFrame(adv, fg_color="transparent")
+            cf_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 6))
+            cf_row.grid_columnconfigure(0, weight=1)
+            cf_lbl = ctk.CTkLabel(
+                cf_row,
+                text=self._short_folder(self.cookies_file or "None selected", 38),
+                anchor="w", font=ctk.CTkFont(size=11),
+                text_color=pal["muted"], fg_color=pal["field"],
+                corner_radius=8, height=34, padx=10)
+            cf_lbl.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+
+            def _pick_cf():
+                self.choose_cookies_file()
+                cf_lbl.configure(
+                    text=self._short_folder(
+                        self.cookies_file or "None selected", 38))
+
+            ctk.CTkButton(
+                cf_row, text="Choose…", width=90, height=34, corner_radius=8,
+                fg_color=pal["ghost"], hover_color=pal["ghost_hover"],
+                text_color=pal["main"], command=_pick_cf).grid(
+                row=0, column=1)
+            ctk.CTkLabel(
+                adv,
+                text="Tip: On Windows, Chrome/Edge/Brave can lock or encrypt "
+                     "cookies — Firefox or cookies.txt is most reliable.",
+                font=ctk.CTkFont(size=11), text_color=pal["faint"],
+                wraplength=420, justify="left").grid(
+                row=4, column=0, sticky="w", padx=16, pady=(0, 12))
+
+            # Card 2: Environment info
+            env = ctk.CTkFrame(dlg, fg_color=pal["card"],
+                               border_color=pal["border"], border_width=1,
+                               corner_radius=12)
+            env.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 14))
+            env.grid_columnconfigure(0, weight=1)
+            _section_title(env, "Environment").grid(
+                row=0, column=0, sticky="w", padx=16, pady=(12, 6))
+            js_name, js_path = _js_runtime()
+            ff_path = _ffmpeg_exe()
+            env_text = (
+                f"App version:  {APP_VERSION}\n"
+                f"yt-dlp:       {yt_dlp.version.__version__}\n"
+                f"JS runtime:   {f'{js_name} ({js_path})' if js_name else 'Not found'}\n"
+                f"FFmpeg:       {ff_path or 'Not found'}"
+            )
+            ctk.CTkLabel(
+                env, text=env_text, anchor="w", justify="left",
+                font=ctk.CTkFont(family="Consolas", size=11),
+                text_color=pal["logtext"]).grid(
+                row=1, column=0, sticky="ew", padx=16, pady=(0, 12))
+
+            # Footer actions
+            btns = ctk.CTkFrame(dlg, fg_color="transparent")
+            btns.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 16))
+            btns.grid_columnconfigure(0, weight=1)
+            ctk.CTkButton(
+                btns, text="Check for updates", height=36, corner_radius=9,
+                fg_color=pal["ghost"], hover_color=pal["ghost_hover"],
+                text_color=pal["main"],
+                command=self.check_updates_now).grid(
+                row=0, column=0, sticky="w")
+            ctk.CTkButton(
+                btns, text="Done", width=96, height=36, corner_radius=9,
+                fg_color=pal["accent"], hover_color=pal["accent_hover"],
+                text_color="#FFFFFF", command=dlg.destroy).grid(
+                row=0, column=1, sticky="e")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"⚠ Could not open Settings dialog: {exc}")
 
     def _build_progress_card(self):
         card = ctk.CTkFrame(self.monitor_col, fg_color=FRAME_COLOR,
                             border_color=FRAME_BORDER, border_width=1,
                             corner_radius=14)
-        card.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         card.grid_columnconfigure(0, weight=1)
         self.progress_card = card
         head = ctk.CTkFrame(card, fg_color="transparent")
@@ -1229,7 +1222,7 @@ class ViidaazApp(ctk.CTk):
         card = ctk.CTkFrame(self.monitor_col, fg_color=FRAME_COLOR,
                             border_color=FRAME_BORDER, border_width=1,
                             corner_radius=14)
-        card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         card.grid_columnconfigure(0, weight=1)
         self.queue_card = card
         head = ctk.CTkFrame(card, fg_color="transparent")
@@ -1451,23 +1444,34 @@ class ViidaazApp(ctk.CTk):
                             border_color=FRAME_BORDER, border_width=1,
                             corner_radius=14)
         self.log_card = card
-        card.grid(row=2, column=0, sticky="nsew")
+        card.grid(row=3, column=0, sticky="nsew")
         card.grid_columnconfigure(0, weight=1)
         card.grid_rowconfigure(1, weight=1)
         head = ctk.CTkFrame(card, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 6))
+        head.grid(row=0, column=0, sticky="ew", padx=18, pady=(10, 6))
         head.grid_columnconfigure(0, weight=1)
-        _section_title(head, "Activity").grid(row=0, column=0, sticky="w")
-        ctk.CTkButton(head, text="Clear", width=76, height=28,
-                      corner_radius=8, fg_color="#3A3A3A",
-                      hover_color="#4A4A4A", font=ctk.CTkFont(size=11),
-                      command=self._clear_log).grid(row=0, column=1, sticky="e")
-        # Fixed height: inside the Zone 2 scroll viewport this guarantees
-        # Activity always reserves visible space (never squeezed to zero
-        # when the video-meta row / queue card appear mid-download) and
-        # any remaining overflow is reached via the Zone 2 scrollbar.
+        _section_title(head, "Activity & Logs").grid(row=0, column=0, sticky="w")
+        self.copy_logs_btn = ctk.CTkButton(
+            head, text="Copy logs", width=88, height=28,
+            corner_radius=8, fg_color="#3A3A3A",
+            hover_color="#4A4A4A", text_color=MAIN_TEXT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._copy_logs)
+        self.copy_logs_btn.grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(
+            head, text="Save…", width=68, height=28,
+            corner_radius=8, fg_color="#3A3A3A",
+            hover_color="#4A4A4A", text_color=MAIN_TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._save_logs).grid(row=0, column=2, padx=(0, 6))
+        ctk.CTkButton(
+            head, text="Clear", width=68, height=28,
+            corner_radius=8, fg_color="#3A3A3A",
+            hover_color="#5A2A2A", text_color=MAIN_TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._clear_log).grid(row=0, column=3, sticky="e")
         self.log_box = ctk.CTkTextbox(
-            card, corner_radius=10, fg_color="#1A1A1A", height=240,
+            card, corner_radius=10, fg_color="#1A1A1A", height=220,
             border_color=FRAME_BORDER, border_width=1,
             text_color="#CFCFCF", font=ctk.CTkFont(family="Consolas", size=11),
             wrap="word")
@@ -1477,13 +1481,18 @@ class ViidaazApp(ctk.CTk):
         self.log_box.configure(state="disabled")
 
     def _build_footer(self):
-        foot = ctk.CTkFrame(self, fg_color="#161616", corner_radius=0, height=32)
+        foot = ctk.CTkFrame(self, fg_color="#161616", corner_radius=0, height=30)
         foot.grid(row=2, column=0, sticky="ew")
         foot.grid_columnconfigure(0, weight=1)
         foot.grid_propagate(False)
+        try:
+            ydl_ver = yt_dlp.version.__version__
+            hint = (f"yt-dlp {ydl_ver}  •  Enter: Download  •  "
+                    "Ctrl+V: Paste  •  Esc: Cancel")
+        except Exception:
+            hint = "Enter: Download  •  Ctrl+V: Paste  •  Esc: Cancel"
         self.footer_left = ctk.CTkLabel(
-            foot, text="MP3 and 1080p+ MP4 merges need FFmpeg on your PATH.",
-            font=ctk.CTkFont(size=11), text_color="#6E6E6E")
+            foot, text=hint, font=ctk.CTkFont(size=11), text_color="#6E6E6E")
         self.footer_left.grid(row=0, column=0, sticky="w", padx=20)
         self.footer_right = ctk.CTkLabel(
             foot, text=self.download_dir, font=ctk.CTkFont(size=11),
@@ -1567,13 +1576,21 @@ class ViidaazApp(ctk.CTk):
         self.after(0, self._refresh_js_badge)
 
     def _startup_checks(self):
-        """Log one-time environment hints (JS runtime for full formats)."""
-        name, _path = _js_runtime()
+        """Log one-time environment hints (yt-dlp version, JS runtime, FFmpeg)."""
+        try:
+            ydl_ver = yt_dlp.version.__version__
+            self.after(400, lambda v=ydl_ver: self.log(f"ℹ yt-dlp {v} ready."))
+        except Exception:
+            pass
+        name, path = _js_runtime()
         if name is None:
             self.after(500, lambda: self.log(
                 "ℹ No JS runtime (Deno/Node) found — some YouTube formats "
                 "may be missing or slow. Click the red ● No JS badge "
                 "up top to fix it in one click."))
+        else:
+            self.after(500, lambda n=name, p=path: self.log(
+                f"ℹ JS runtime ready: {n} ({p})"))
         exe = _ffmpeg_exe()
         if exe:
             self.after(600, lambda: self.log(f"ℹ FFmpeg ready: {exe}"))
@@ -1583,50 +1600,10 @@ class ViidaazApp(ctk.CTk):
                 "will fail. Reinstall viidaaz or add FFmpeg to PATH."))
 
     # ------------------------------------------------------------------
-    # Responsive: stack panes on narrow windows, side-by-side when wide
+    # Resize hook — keeps window inside display work area
     # ------------------------------------------------------------------
     def _on_root_resize(self, _event=None):
-        if self._resize_after_id:
-            try:
-                self.after_cancel(self._resize_after_id)
-            except Exception:
-                pass
-        self._resize_after_id = self.after(150, self._apply_responsive)
-        # Any user-driven maximize / restore / move re-runs the fit guardian.
         self._guard_window()
-
-    def _apply_responsive(self):
-        try:
-            w = self.winfo_width()
-        except Exception:
-            return
-        want_side = w >= 920
-        if want_side == self._side_by_side:
-            return
-        self._side_by_side = want_side
-        # detach both panes, then re-grid in the right arrangement
-        try:
-            self.rail_scroll.grid_forget()
-            self.monitor_scroll.grid_forget()
-        except Exception:
-            pass
-        if want_side:
-            self.split.grid_columnconfigure(0, weight=0, minsize=372)
-            self.split.grid_columnconfigure(1, weight=1)
-            self.split.grid_rowconfigure(0, weight=1)
-            self.split.grid_rowconfigure(1, weight=0)
-            self.rail_scroll.grid(row=0, column=0, sticky="nsew",
-                                  padx=(0, 12), pady=0)
-            self.monitor_scroll.grid(row=0, column=1, sticky="nsew")
-        else:
-            self.split.grid_columnconfigure(0, weight=1)
-            self.split.grid_columnconfigure(1, weight=0)
-            self.split.grid_rowconfigure(0, weight=0)
-            self.split.grid_rowconfigure(1, weight=1)
-            self.rail_scroll.grid(row=0, column=0, sticky="ew",
-                                  padx=0, pady=(0, 12))
-            self.monitor_scroll.grid(row=1, column=0, sticky="nsew")
-        self._refresh_pane_scrolls()
 
     # ------------------------------------------------------------------
     # Logging (thread-safe)
@@ -1652,6 +1629,44 @@ class ViidaazApp(ctk.CTk):
         except Exception:
             pass
 
+    def _copy_logs(self):
+        try:
+            text = self.log_box.get("1.0", "end").strip()
+            if not text:
+                return
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            if self._copy_feedback_after_id:
+                try:
+                    self.after_cancel(self._copy_feedback_after_id)
+                except Exception:
+                    pass
+            self.copy_logs_btn.configure(text="✓ Copied")
+            self._copy_feedback_after_id = self.after(
+                1800, lambda: self.copy_logs_btn.configure(text="Copy logs"))
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"⚠ Couldn't copy logs: {exc}")
+
+    def _save_logs(self):
+        try:
+            text = self.log_box.get("1.0", "end").strip()
+            if not text:
+                return
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = filedialog.asksaveasfilename(
+                title="Save activity log",
+                initialdir=self.download_dir,
+                initialfile=f"viidaaz_log_{stamp}.txt",
+                defaultextension=".txt",
+                filetypes=[("Text log", "*.txt *.log"), ("All files", "*.*")],
+            )
+            if path:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text + "\n")
+                self.log(f"💾 Log saved: {path}")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Save log failed", f"{exc}")
+
     def _clear_log(self):
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
@@ -1666,11 +1681,7 @@ class ViidaazApp(ctk.CTk):
         selected = filedialog.askdirectory(initialdir=self.download_dir)
         if selected:
             self.download_dir = selected
-            self.folder_label.configure(text=selected)
-            try:
-                self.footer_right.configure(text=selected)
-            except Exception:
-                pass
+            self._update_folder_displays(selected)
             self._schedule_config_save()
 
     def choose_cookies_file(self):
@@ -1719,7 +1730,9 @@ class ViidaazApp(ctk.CTk):
 
     def _fetch_title(self, url: str):
         try:
-            with yt_dlp.YoutubeDL({"quiet": True, "noplaylist": True}) as ydl:
+            opts = {"quiet": True, "noplaylist": True, "socket_timeout": 10}
+            self._apply_js_runtime(opts)
+            with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             title = (info or {}).get("title", "").strip()
             duration = (info or {}).get("duration_string") or ""
@@ -1868,8 +1881,9 @@ class ViidaazApp(ctk.CTk):
             if self._cancel_event.is_set():
                 self.after(0, self._cancelled)
                 return
+            label = "DEFAULT (yt-dlp auto)" if client == "default" else client.upper()
             self._log_from_thread(
-                f"🔍 Pre-check: trying {client.upper()} client…")
+                f"🔍 Pre-check: trying {label} client…")
             try:
                 check_opts = {
                     "quiet": False,
@@ -1878,8 +1892,12 @@ class ViidaazApp(ctk.CTk):
                     "socket_timeout": 20,
                     "retries": 2,
                     "logger": _YTLogger(self),
-                    "extractor_args": {"youtube": {"player_client": [client]}},
                 }
+                if client != "default":
+                    check_opts["extractor_args"] = {
+                        "youtube": {"player_client": [client]}
+                    }
+                self._apply_js_runtime(check_opts)
                 self._apply_cookies(check_opts, item)
                 with yt_dlp.YoutubeDL(check_opts) as ydl:
                     info = ydl.extract_info(url, download=False)
@@ -1889,11 +1907,16 @@ class ViidaazApp(ctk.CTk):
             except Exception as exc:  # noqa: BLE001 — bot-check, 429, bad URL…
                 last_error = str(exc)
                 self._log_from_thread(
-                    f"   ✗ {client.upper()}: {self._short_reason(last_error)}")
+                    f"   ✗ {label}: {self._short_reason(last_error)}")
+                if self._looks_like_cookie_read_error(last_error):
+                    self._log_from_thread(
+                        "   ⛔ Browser cookie read failed — skipping other clients "
+                        "(they would fail the same way).")
+                    break
                 continue
             if info:
                 self._active_client = client
-                self._log_from_thread(f"   ✓ {client.upper()} client worked.")
+                self._log_from_thread(f"   ✓ {label} client worked.")
                 if client in ("android", "ios"):
                     self._log_from_thread(
                         "   ℹ Mobile clients cap quality around 720p.")
@@ -2015,11 +2038,34 @@ class ViidaazApp(ctk.CTk):
         return "ok", f"{title}" + (f" ({dur_s})" if dur_s else ""), issues
 
     @staticmethod
+    def _looks_like_cookie_read_error(raw: str) -> bool:
+        low = raw.lower()
+        return any(s in low for s in (
+            "could not copy",
+            "cookie database",
+            "failed to decrypt",
+            "app-bound",
+            "could not find chrome cookies",
+            "could not find edge cookies",
+            "could not find brave cookies",
+            "could not find firefox cookies",
+        )) or ("cookie" in low and ("dpapi" in low or "permission denied" in low))
+
+    @staticmethod
     def _short_reason(raw: str) -> str:
         low = raw.lower()
+        if ViidaazApp._looks_like_cookie_read_error(raw):
+            return ("Couldn't read browser cookies (close the browser, "
+                    "use Firefox, or export a cookies.txt file).")
         if "not a bot" in low or "sign in to confirm" in low:
             return ("YouTube bot-check on this network "
-                    "(add cookies or switch network).")
+                    "(enable ③ Cookies or switch network).")
+        if "page needs to be reloaded" in low:
+            return ("YouTube rejected this session (“The page needs to be "
+                    "reloaded”) — enable ③ Cookies or switch Strategy to Auto.")
+        if "only images are available" in low or "sabr" in low:
+            return ("YouTube returned no downloadable video streams "
+                    "(SABR-only / client blocked).")
         if "429" in low or "too many requests" in low:
             return "Rate-limited by YouTube (HTTP 429) — wait / switch network."
         if "private" in low:
@@ -2045,6 +2091,17 @@ class ViidaazApp(ctk.CTk):
             cf = (item or {}).get("cookies_file", self.cookies_file)
             return cf or "cookies.txt (no file chosen)"
         return mode
+
+    @staticmethod
+    def _apply_js_runtime(opts: dict) -> None:
+        """Pass the detected JS runtime (deno/node/bun) to yt-dlp.
+
+        yt-dlp only enables deno by default; Node/Bun must be explicitly
+        registered via `js_runtimes` or YouTube JS challenges are skipped.
+        """
+        name, path = _js_runtime()
+        if name and path:
+            opts["js_runtimes"] = {name: {"path": path}}
 
     def _apply_cookies(self, opts: dict, item: dict | None = None) -> None:
         """Attach browser/file cookies so YouTube drops the bot-check."""
@@ -2094,8 +2151,11 @@ class ViidaazApp(ctk.CTk):
             "progress_hooks": [self._progress_hook],
             "postprocessor_hooks": [self._postprocessor_hook],
             # Download through the client that survived pre-flight.
+            # When "default" won, leave extractor_args unset so yt-dlp uses
+            # its built-in default clients (anonymous or authenticated).
             **({"extractor_args": {"youtube": {"player_client": [client]}}}
-               if (client := self._active_client) else {}),
+               if (client := self._active_client) and client != "default"
+               else {}),
             # Point yt-dlp at the bundled FFmpeg (falls back to PATH).
             **({"ffmpeg_location": _exe} if (_exe := _ffmpeg_exe()) else {}),
             **({"postprocessors": [{
@@ -2104,6 +2164,7 @@ class ViidaazApp(ctk.CTk):
                 "preferredquality": "192"}]}
                if is_audio else {"merge_output_format": "mp4"}),
         }
+        self._apply_js_runtime(opts)
         self._apply_cookies(opts, item)
         return opts
 
@@ -2198,19 +2259,19 @@ class ViidaazApp(ctk.CTk):
     # -- UI updates (main thread only) -----------------------------------
     def _set_stage(self, text: str, indeterminate: bool = False):
         self.stage_label.configure(text=f"Stage: {text}")
+        if self._pulse_after_id:
+            try:
+                self.after_cancel(self._pulse_after_id)
+            except Exception:
+                pass
+            self._pulse_after_id = None
         self._indeterminate = indeterminate
         if indeterminate:
             self._pulse_indeterminate()
-        else:
-            if self._pulse_after_id:
-                try:
-                    self.after_cancel(self._pulse_after_id)
-                except Exception:
-                    pass
-                self._pulse_after_id = None
 
     def _pulse_indeterminate(self):
         if not self._indeterminate or not self.is_downloading:
+            self._pulse_after_id = None
             return
         import math
         val = 0.15 + 0.7 * abs(math.sin(time.time() * 1.4))
@@ -2221,6 +2282,12 @@ class ViidaazApp(ctk.CTk):
         self._pulse_after_id = self.after(100, self._pulse_indeterminate)
 
     def _start_timer(self):
+        if self._timer_after_id:
+            try:
+                self.after_cancel(self._timer_after_id)
+            except Exception:
+                pass
+            self._timer_after_id = None
         self._tick_timer()
 
     def _tick_timer(self):
@@ -2287,6 +2354,8 @@ class ViidaazApp(ctk.CTk):
             pass
 
     def _on_finished_file(self, filename: str):
+        if not self.is_downloading:
+            return
         self._last_progress_time = time.time()
         self._dl_phase = "post"  # pause no longer safe: output may be complete
         try:
@@ -2306,6 +2375,8 @@ class ViidaazApp(ctk.CTk):
             text="Download finished — merging/converting (FFmpeg)…")
 
     def _on_postproc_started(self, pp: str, title: str):
+        if not self.is_downloading:
+            return
         self._last_progress_time = time.time()
         self.log(f"⚙ {pp}: {title or ''}".strip())
         self._set_stage(f"{pp}…", indeterminate=True)
@@ -2314,6 +2385,17 @@ class ViidaazApp(ctk.CTk):
     def _on_postproc_finished(self):
         self._last_progress_time = time.time()
         self.log("✔ Post-processing done.")
+        if self._pulse_after_id:
+            try:
+                self.after_cancel(self._pulse_after_id)
+            except Exception:
+                pass
+            self._pulse_after_id = None
+        self._indeterminate = False
+        try:
+            self.progress_bar.set(1.0)
+        except Exception:
+            pass
 
     def _finish_active(self, status: str):
         item = self.active_item
@@ -2323,6 +2405,7 @@ class ViidaazApp(ctk.CTk):
         self._after_item()
 
     def _succeed(self):
+        self._stop_timer()
         self._set_step(3)
         self.progress_bar.set(1.0)
         self.percent_label.configure(text="100%")
@@ -2338,6 +2421,8 @@ class ViidaazApp(ctk.CTk):
         self._finish_active("done")
         if more:
             return  # queue keeps flowing; no popup per item
+        self._stop_timer()
+        self.progress_bar.set(1.0)
         self._set_stage_text("Done ✅")
         if messagebox.askyesno("Download complete",
                                "Your file was saved successfully!\n\n"
@@ -2360,6 +2445,7 @@ class ViidaazApp(ctk.CTk):
             pass
 
     def _cancelled(self):
+        self._stop_timer()
         item = self.active_item
         title = (item or {}).get("title") or "Download"
         self._set_stage_text("Cancelled")
@@ -2369,6 +2455,7 @@ class ViidaazApp(ctk.CTk):
         self._finish_active("cancelled")
 
     def _fail(self, message: str):
+        self._stop_timer()
         item = self.active_item
         title = (item or {}).get("title") or "Download"
         if item is not None:
@@ -2693,7 +2780,7 @@ class ViidaazApp(ctk.CTk):
         text += "\nDownload and install it now? The app will exit."
         if not messagebox.askyesno("Update available", text):
             return
-            self.log(f"▼ Downloading update {tag}…")
+        self.log(f"▼ Downloading update {tag}…")
         threading.Thread(target=self._download_and_install_update,
                          args=(tag, asset_url), daemon=True).start()
 
@@ -2733,16 +2820,29 @@ class ViidaazApp(ctk.CTk):
         low = raw.lower()
         if "private" in low:
             return "This video is private and can't be downloaded."
+        if ViidaazApp._looks_like_cookie_read_error(raw):
+            return ("viidaaz couldn't read cookies from that browser.\n\n"
+                    "Fixes:\n"
+                    "• Close the browser completely before downloading.\n"
+                    "• On Windows, Chrome/Edge/Brave App-Bound encryption can "
+                    "block cookie reading — try Firefox instead, or export a "
+                    "cookies.txt file and select it in ③ Cookies.")
         if "not a bot" in low or "sign in to confirm" in low:
             return ("YouTube is blocking automated downloads from this network "
                     "(“Sign in to confirm you're not a bot”).\n\n"
                     "Fixes that usually work:\n"
                     "• In ③ Cookies, set YouTube cookies to your browser "
-                    "(close the browser first) and retry.\n"
+                    "(close the browser first) or select a cookies.txt file.\n"
                     "• Or try a different network (e.g. phone hotspot) — "
                     "shared/VPN IPs get flagged most.\n"
-                    "• Install Deno (winget install DenoLand.Deno) so all "
-                    "formats can be resolved.")
+                    "• Keep Strategy set to Auto (recommended).")
+        if "page needs to be reloaded" in low:
+            return ("YouTube rejected this session (“The page needs to be "
+                    "reloaded”).\n\n"
+                    "Try:\n"
+                    "• Keep Strategy on Auto (recommended).\n"
+                    "• Enable ③ Cookies with Firefox or an exported cookies.txt.\n"
+                    "• Make sure you're on the latest viidaaz / yt-dlp build.")
         if "429" in low or "too many requests" in low:
             return ("YouTube rate-limited this IP (HTTP 429 — too many requests).\n\n"
                     "Wait a few minutes and retry, or switch networks. "
